@@ -506,6 +506,12 @@ function PalletEngineFactory() {
     PINWHEEL_MAX_LOOPS: 1500000,  /* … the rectangle's own 4-nested search is at most this many steps … */
     PINWHEEL_MS_PER_SOLVER: 120,  /* … and within this time budget per carton size */
     MAX_UNITS: 300,
+    MIXED_PROBE: 24,              /* mixed stacks: layouts tried for each question asked while a load is being filled … */
+    MIXED_PLAN: 400,              /* … and for a load that is going to be shown (same sequence, so it always finds what a probe found) */
+    MIXED_LAYOUTS: 6,             /* … keeping the most stable of this many */
+    MIXED_MAX_FILL: 0.92,         /* … not worth trying for loads fuller than this */
+    MIXED_FILL_BUDGET: 1500,      /* effort for “what else fits” on one load unit */
+    MIXED_BUDGET: 4000,           /* … and at most this many layouts for all questions of one calculation */
     EXACT_MATCH_PP: 0.05,
     PROGRESS_EVERY: 15
   };
@@ -1350,6 +1356,121 @@ function PalletEngineFactory() {
     return { ok: true, cartons, meta: { method: 'blocks', strategy: `Column blocks (${axis === 'x' ? 'strips across the length' : 'strips across the width'})`, blocks, freeLength: r3(plan.limit - plan.used), axis, height: r3(height), cog: wsum ? wz / wsum : 0 } };
   }
 
+  /* ============== PACKING ENGINE — MIXED STACKS (pallets) ================
+     Third method, used only when neither column blocks nor full layers find a
+     layout. Cartons are placed one by one on any flat, load-bearing surface
+     (the pallet or the tops of cartons at one height), so short and tall
+     stacks can stand side by side and small cartons can share a large one.
+     Every carton is fully supported, therefore no two cartons can overlap.
+     A repeatable guided search varies the order and the way each group of
+     equal cartons is placed. The result passes the same physical check as
+     every other plan, and layouts rated unsafe are not accepted. */
+  function mixedPack(ctx, counts, tries, wanted, accept) {
+    const g = ctx.geom, R = ctx.region, c = g.c, H = g.usableH;
+    const act = ctx.items.filter(it => counts[it.idx] > 0)
+      .sort((p, q) => (q.vol - p.vol) || (q.weight - p.weight) || (p.sku < q.sku ? -1 : p.sku > q.sku ? 1 : 0));
+    let seed = 17;
+    const mixIn = v => { seed = (Math.imul(seed ^ Math.round(v), 0x01000193) >>> 0) || 1; };
+    act.forEach(it => { mixIn(counts[it.idx]); mixIn(it.l); mixIn(it.w); mixIn(it.h); });
+    mixIn(R.l); mixIn(R.w); mixIn(H);
+    const rnd = n => { seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed % n; };
+
+    const freeOf = s => {
+      if (s.fs) return s.fs;
+      const tops = s.tops.filter(t => t.allow >= 1);
+      if (!tops.length) s.fs = new FreeSpace([]);
+      else if (c > 0 && s.z > 0) s.fs = new FreeSpace(tops);  /* the clearance strip between two cartons is air: never bridge it */
+      else s.fs = freeSpaceFromSupport(R, tops);
+      for (const u of s.used) s.fs.occupy(u);
+      return s.fs;
+    };
+    const spot = (fs, a, b, heur) => {
+      let best = null, s1 = Infinity, s2 = Infinity;
+      for (const f of fs.free) for (let o = 0; o < (Math.abs(a - b) > EPS ? 2 : 1); o++) {
+        const l = o ? b : a, w = o ? a : b;
+        if (l > f.l + EPS || w > f.w + EPS) continue;
+        const dx = f.l - l, dy = f.w - w;
+        const p = heur === 0 ? Math.min(dx, dy) : heur === 1 ? f.y : f.x, q = heur === 0 ? Math.max(dx, dy) : heur === 1 ? f.x : f.y;
+        if (p < s1 - EPS || (Math.abs(p - s1) <= EPS && q < s2 - EPS)) { s1 = p; s2 = q; best = { x: r3(f.x), y: r3(f.y), l, w, waste: Math.min(dx, dy) }; }
+      }
+      return best;
+    };
+    const build = groups => {
+      const surf = [{ z: 0, tops: [{ x: R.x, y: R.y, l: R.l, w: R.w, allow: Infinity }], used: [], fs: null }];
+      const cartons = [];
+      let missing = 0;
+      const missed = [];
+      const put = (s, it, st, r) => {
+        let under = Infinity, tier = 1;
+        for (const t of s.tops) if (rectsOverlap(r, t)) { under = Math.min(under, t.allow); tier = Math.max(tier, (t.tier || 0) + 1); }
+        if (s.fs) s.fs.occupy(r);
+        s.used.push(r);
+        const allow = Math.min(it.supports ? it.maxLayers - 1 : 0, under - 1), top = r3(s.z + st.h);
+        cartons.push({ itemIdx: it.idx, rect: { x: r.x, y: r.y, l: r.l, w: r.w }, z: s.z, h: st.h, layer: tier });
+        let u = null, at = 0;
+        while (at < surf.length && surf[at].z < top - EPS) at++;
+        if (at < surf.length && Math.abs(surf[at].z - top) <= EPS) u = surf[at]; else { u = { z: top, tops: [], used: [], fs: null }; surf.splice(at, 0, u); }
+        u.tops.push({ x: r.x, y: r.y, l: r.l, w: r.w, allow, tier });
+        if (allow >= 1) u.fs = null;
+      };
+      for (const G of groups) {
+        const it = G.it, st = it.stances[G.stance % it.stances.length], a = r3(st.a + c), b = r3(st.b + c);
+        let left = G.n;
+        while (left > 0) {
+          let S = null, P = null;
+          if (G.level === 2) {                       /* tightest spot on any surface */
+            for (const s of surf) { if (s.z + st.h > H + EPS) break; const p = spot(freeOf(s), a, b, G.heur); if (p && (!P || p.waste < P.waste - EPS)) { P = p; S = s; } }
+          } else {
+            const n = surf.length;
+            for (let k = 0; k < n && !P; k++) { const s = surf[G.level === 1 ? n - 1 - k : k]; if (s.z + st.h > H + EPS) continue; P = spot(freeOf(s), a, b, G.heur); S = s; }
+          }
+          if (!P) break;
+          if (G.level === 0 && G.pattern) {          /* whole pattern on the lowest surface */
+            const rs = fillPattern(ctx, freeOf(S), a, b, left);
+            if (rs.length) { S.fs = null; rs.forEach(r => put(S, it, st, r)); left -= rs.length; continue; }
+          }
+          put(S, it, st, P); left--;
+        }
+        if (left > 0) { missing += left * it.vol; missed.push(G); }
+      }
+      return { cartons, missing, missed };
+    };
+    const group = (it, n, level, heur, pattern) => ({ it, n, level, heur, pattern, stance: 0 });
+    const orders = [
+      act, act.slice().sort((p, q) => (q.stances[0].a * q.stances[0].b - p.stances[0].a * p.stances[0].b) || (q.vol - p.vol)),
+      act.slice().sort((p, q) => q.stances[0].h - p.stances[0].h || q.vol - p.vol)
+    ];
+    const start = [];
+    for (const [lv, he, pa] of [[1, 0, false], [0, 0, true], [2, 0, false], [1, 1, false], [0, 1, false], [1, 2, false]]) for (const o of orders.slice(0, lv === 1 ? 3 : 2)) start.push(o.map(it => group(it, counts[it.idx], lv, he, pa)));
+    const vary = base => {
+      const G = base.groups.map(x => Object.assign({}, x));
+      const steps = 1 + rnd(2);
+      for (let s = 0; s < steps; s++) {
+        const k = rnd(6), i = rnd(G.length);
+        if (k === 0 && base.missed.length) { const m = base.missed[rnd(base.missed.length)], j = base.groups.indexOf(m); if (j > 0 && G[j]) { const [x] = G.splice(j, 1); G.splice(rnd(j), 0, x); } }
+        else if (k === 1 && G.length > 1) { const [x] = G.splice(i, 1); G.splice(rnd(G.length + 1), 0, x); }
+        else if (k === 2) { G[i].level = rnd(3); G[i].pattern = rnd(2) === 0; }
+        else if (k === 3) G[i].heur = rnd(3);
+        else if (k === 4 && G[i].n > 1 && G.length < act.length + 5) { const n = 1 + rnd(G[i].n - 1), y = Object.assign({}, G[i], { n: G[i].n - n, level: rnd(3), heur: rnd(3) }); G[i].n = n; G.splice(rnd(G.length + 1), 0, y); }
+        else if (k === 5) { if (G[i].it.stances.length > 1) G[i].stance = rnd(G[i].it.stances.length); else { G[i].level = 1; G[i].heur = rnd(3); } }
+      }
+      return G;
+    };
+    const all = volOf(ctx, counts);
+    let cur = null, found = 0, low = Infinity, t = 0;
+    for (; t < tries; t++) {
+      /* Far from fitting after the first tries: such loads are practically never solved later. */
+      if ((t === 6 && low > 0.2 * all) || (t === 14 && low > 0.1 * all)) break;
+      const groups = t < start.length ? start[t] : vary(cur);
+      const r = build(groups);
+      r.groups = groups;
+      if (r.missing === 0 && accept(r.cartons) && ++found >= wanted) break;
+      low = Math.min(low, r.missing);
+      if (!cur || r.missing <= cur.missing || rnd(40) === 0) cur = r;
+    }
+    return t;
+  }
+
   /* =========================== PACKING FRONT DOOR ========================
      "Can these specific cartons physically be placed?"  */
   function weightOf(ctx, n) { let s = 0; for (let i = 0; i < n.length; i++) s += n[i] * ctx.items[i].weight; return s; }
@@ -1362,20 +1483,49 @@ function PalletEngineFactory() {
     for (let i = 0; i < counts.length; i++) if (counts[i] > 0 && !ctx.items[i].stances.length) return { ok: false, reason: 'SPACE' };
     if (volOf(ctx, counts) > (g.L + 2 * g.ov) * (g.W + 2 * g.ov) * g.usableH + 1e-6) return { ok: false, reason: 'SPACE' };
     if (g.kind === 'container') return blockPack(ctx, counts, ['x']);
+    /* A single-SKU pallet load fits when the single-SKU planner (used by unitPlanFor) can hold it. */
+    if (!best) { let only = -1, k = 0; for (let i = 0; i < counts.length; i++) if (counts[i] > 0) { only = i; k++; } if (k === 1 && singleCapacity(ctx, only) >= counts[only]) return { ok: true, cartons: [], meta: {} }; }
+    /* spreadLoad plans the same order several times: remember what the regular layouts answered. */
+    const key = !best && ctx.regular ? counts.join(',') : null, known = key === null ? undefined : ctx.regular.get(key);
+    if (known === true) return { ok: true, cartons: [], meta: {} };
     /* Search: the fast block packer first, layered packer second.
        Final plan: realistic full layers are preferred; blocks are the fallback. */
-    if (!best) { const b = blockPack(ctx, counts, ['x', 'y']); if (b.ok) return b; }
+    if (!best && known === undefined) { const b = blockPack(ctx, counts, ['x', 'y']); if (b.ok) { if (key !== null) ctx.regular.set(key, true); return b; } }
     const strategies = best ? STRATEGIES : STRATEGIES.slice(0, CONFIG.SEARCH_STRATEGIES);
     let winner = null;
-    for (const s of strategies) {
+    if (known === undefined) for (const s of strategies) {
       const r = runStrategy(ctx, counts, s);
       if (!r.ok) continue;
+      if (key !== null) ctx.regular.set(key, true);
       const f = flattenLayers(ctx, r);
       if (!best) return f;
       if (!winner || f.meta.height < winner.meta.height - EPS || (Math.abs(f.meta.height - winner.meta.height) <= EPS && f.meta.cog < winner.meta.cog - EPS)) winner = f;
     }
     if (winner) return winner;
-    return best ? blockPack(ctx, counts, ['x', 'y']) : { ok: false, reason: 'SPACE' };
+    if (key !== null) ctx.regular.set(key, false);
+    if (best) { const b = blockPack(ctx, counts, ['x', 'y']); if (b.ok) return b; }
+    if (best || ctx.mixed > 0) return mixedLoad(ctx, counts, best ? CONFIG.MIXED_PLAN : CONFIG.MIXED_PROBE, best ? CONFIG.MIXED_LAYOUTS : 1);
+    return { ok: false, reason: 'SPACE' };
+  }
+
+  /* Mixed stacks: validated and rated before they count as a fit; the most stable layout found is used. */
+  function mixedLoad(ctx, counts, tries, wanted) {
+    const g = ctx.geom;
+    if (g.kind !== 'pallet' || volOf(ctx, counts) > CONFIG.MIXED_MAX_FILL * (g.L + 2 * g.ov) * (g.W + 2 * g.ov) * g.usableH) return { ok: false, reason: 'SPACE' };
+    const RATE = { green: 0, amber: 1 };
+    let win = null;
+    const used = mixedPack(ctx, counts, tries, wanted, cartons => {
+      const plan = buildPlan(ctx, { cartons, meta: {} }, counts);
+      if (!plan.validation.ok) return false;
+      const a = assessPlan(ctx, plan, null, ctx.assessment), st = a.stability, s = RATE[a.checks.find(k => k.key === 'stability').status];
+      if (s === undefined) return false;
+      const rank = [s, st.columns.length, st.heavyOnLight.length, st.cogRatio];
+      const d = win ? rank.map((v, i) => v - win.rank[i]).find(v => Math.abs(v) > 1e-9) || 0 : -1;
+      if (d < 0) win = { rank, cartons, height: plan.kpis.stackHeight };
+      return true;
+    });
+    if (wanted === 1) ctx.mixed -= used;
+    return win ? { ok: true, cartons: win.cartons, meta: { method: 'mixed', strategy: 'Mixed stacks', height: win.height, cog: win.rank[3] * win.height } } : { ok: false, reason: 'SPACE' };
   }
 
   /* Uniform 2-D grid index over carton footprints: turns "which cartons are near this
@@ -1625,7 +1775,7 @@ function PalletEngineFactory() {
     const items = productsRaw.map((p, i) => buildItem(normaliseProduct(p), i, geom, req.orientationPolicy));
     items.forEach(it => { if (it.problem) errors.push(it.problem); });
     if (geom.ov > 0) warnings.push(`Overhang is enabled: bottom-layer cartons may extend up to ${geom.ov} mm beyond each pallet edge.`);
-    const ctx = { geom, items, region: geom.region, solvers: new Map() };
+    const ctx = { geom, items, region: geom.region, solvers: new Map(), assessment: req.assessment, mixed: 0 };
     return { errors, warnings, geom, items, ctx };
   }
 
@@ -1826,7 +1976,7 @@ function PalletEngineFactory() {
     const extras = (req.fillProducts || []).filter(p => p && !baseIds.has(p.id) && p.active !== false && !validateProductRecord(p).length).slice(0, 15);
     const raw = baseRaw.concat(extras);
     const items = raw.map((p, i) => buildItem(normaliseProduct(p), i, geom, req.orientationPolicy));
-    const ctx = { geom, items, region: geom.region, solvers: opts.solvers || new Map() };
+    const ctx = { geom, items, region: geom.region, solvers: opts.solvers || new Map(), assessment: req.assessment, mixed: CONFIG.MIXED_PROBE };
     const nb = baseRaw.length;
     const n0 = counts.concat(extras.map(() => 0));
     const oracle = makeOracle(ctx, null);
@@ -1834,7 +1984,7 @@ function PalletEngineFactory() {
     const availVol = geom.L * geom.W * geom.usableH;
     const utilOf = n => { const v = (100 * volOf(ctx, n)) / availVol, w = isFinite(geom.maxNet) ? (100 * weightOf(ctx, n)) / geom.maxNet : 0; return { vol: r1(v), cap: r1(Math.max(v, w)) }; };
     const current = utilOf(n0);
-    if (!oracle(n0).ok) return { current, suggestions: [], combined: null, note: 'The current plan could not be re-planned with additional products.' };
+    if (!oracle(n0).ok && !unitPlanFor(ctx, n0)) return { current, suggestions: [], combined: null, note: 'The current plan could not be re-planned with additional products.' };
     /* Max cartons / locked quantities of mix rows cap what may be added (extras are unlimited). */
     const limitOf = i => n0[i] + (i < nb && opts.maxAdd && isFinite(opts.maxAdd[i]) ? Math.max(0, opts.maxAdd[i]) : Infinity);
     const cands = items.filter(it => !it.problem && it.stances.length && limitOf(it.idx) > n0[it.idx]).map(it => it.idx);
@@ -1849,8 +1999,11 @@ function PalletEngineFactory() {
         extraOutsideMix: adds.filter(a => !a.inMix).map(a => a.sku)
       };
     };
+    /* Every SKU gets the same share of the mixed-stack effort, so the advice does not depend on their order. */
+    const share = Math.ceil((opts.mixedBudget || CONFIG.MIXED_FILL_BUDGET) / (cands.length + 1));
     const found = [];
     for (const i of cands) {
+      ctx.mixed = share;
       const n = greedyGrow(n0, (t, blocked) => (blocked.has(i) || t[i] >= limitOf(i) ? -1 : i), oracle);
       if (n[i] > n0[i]) found.push({ n, d: describe(n, 'single') });
     }
@@ -1860,6 +2013,7 @@ function PalletEngineFactory() {
       for (const i of cands) { if (blocked.has(i) || t[i] >= limitOf(i)) continue; if (best < 0 || items[i].vol > items[best].vol) best = i; }
       return best;
     };
+    ctx.mixed = share;
     const comb = greedyGrow(n0, pickBig, oracle);
     const verify = n => { const plan = unitPlanFor(ctx, n); return !!(plan && plan.validation.ok); };
     const verified = found.slice(0, 8).filter(f => verify(f.n)).map(f => f.d);
@@ -2173,8 +2327,10 @@ function PalletEngineFactory() {
       if (lo[i] > capSingle[i]) errors.push(`${locked[i] ? 'Locked quantity' : 'Minimum carton requirement'} impossible: ${it.sku} requires ${lo[i]} cartons, but at most ${capSingle[i]} fit on this ${geom.kind} even on their own.`);
     });
     if (errors.length) return { ok: false, errors, warnings };
-    const oracle = makeOracle(ctx, hooks);
-    if (lo.some(v => v > 0) && !oracle(lo).ok) {
+    let oracle = makeOracle(ctx, hooks);
+    /* Quantities the user fixed (locked, minimum, or one given combination) may also use mixed stacks. */
+    if (Array.isArray(req.fixedCounts) || (lo.some(v => v > 0) && !oracle(lo).ok && unitPlanFor(ctx, lo))) { ctx.mixed = CONFIG.MIXED_BUDGET; oracle = makeOracle(ctx, hooks); }
+    if (lo.some(v => v > 0) && !oracle(lo).ok && !unitPlanFor(ctx, lo)) {
       return { ok: false, warnings, errors: [`The minimum / locked quantities (${items.map((it, i) => (lo[i] ? `${it.sku} × ${lo[i]}` : null)).filter(Boolean).join(', ')}) cannot be physically placed together on this ${geom.kind} (${weightOf(ctx, lo) > geom.maxNet ? 'weight limit exceeded' : 'no valid layer arrangement found'}).`] };
     }
     const L = geom.L, W = geom.W, H = geom.usableH;
@@ -2216,7 +2372,7 @@ function PalletEngineFactory() {
     const record = n => { pool.set(n.join(','), n.slice()); };
     const searchInfo = { exact: false, polished: false, combinationSpace: null };
     if (fixed) record(fixed);
-    else if (oracle(lo).ok) record(lo);
+    else if (oracle(lo).ok || (ctx.mixed !== 0 && lo.some(v => v > 0))) record(lo);
 
     if (M.length && !fixed) {
       /* A1 — target-following growth: always add the carton that keeps the mix closest to target. */
@@ -2555,12 +2711,44 @@ function PalletEngineFactory() {
       const u = { no: k + 1, counts: n, description: describeCounts(ctx, n), plan, ok: !!(plan && plan.validation.ok) };
       if (plan) {
         u.assessment = assessPlan(ctx, plan, null, req && req.assessment);
-        u.fill = req && rows && !req.noFill && list.length <= 20 ? fillSuggestions(req, rows.map(r => r.product), n, { solvers: ctx.solvers }) : null;
+        u.fill = req && rows && !req.noFill && list.length <= 20 ? fillSuggestions(req, rows.map(r => r.product), n, { solvers: ctx.solvers, mixedBudget: Math.max(150, Math.min(CONFIG.MIXED_FILL_BUDGET, Math.round(6000 / list.length))) }) : null;
         applyFillToAssessment(u.assessment, u.fill);
         u.forecast = req && rows && !req.noFill && list.length <= 20 ? forecastFor(req, rows.map(r => r.product), plan, n, { solvers: ctx.solvers }) : null;
       }
       return u;
     });
+  }
+
+  /* Fewest load units that volume and weight allow in theory. */
+  function minUnits(ctx, counts) {
+    const g = ctx.geom;
+    return Math.max(1, Math.ceil(volOf(ctx, counts) / ((g.L + 2 * g.ov) * (g.W + 2 * g.ov) * g.usableH) - 1e-9), isFinite(g.maxNet) ? Math.ceil(weightOf(ctx, counts) / g.maxNet - 1e-9) : 1);
+  }
+
+  /* Split an order over load units. The regular layouts (blocks, full layers) come first; mixed stacks,
+     and planning all units at once, replace them only when that saves a load unit. */
+  function spreadLoad(ctx, counts, hooks) {
+    const oneByOne = () => {
+      const oracle = makeOracle(ctx, hooks);
+      let first = fillOneUnit(ctx, oracle, counts);
+      if (sumArr(first) === 0) { const i = counts.findIndex(v => v > 0); first = counts.map(() => 0); first[i] = Math.min(counts[i], singleCapacity(ctx, i)); }
+      const rest = allocateShipment(ctx, counts.map((v, i) => v - first[i]), hooks);
+      return { list: [first].concat(rest.units), error: rest.error || null, exhausted: rest.exhausted || oracle.exhausted(), stats: oracle.stats() };
+    };
+    const atOnce = () => { const r = allocateShipment(ctx, counts, hooks); return { list: r.units, error: r.error || null, exhausted: r.exhausted }; };
+    const least = minUnits(ctx, counts);
+    if (ctx.geom.kind === 'pallet') ctx.regular = new Map();
+    let win = oneByOne();
+    if (ctx.geom.kind !== 'pallet' || win.error) { ctx.regular = null; return win; }
+    for (const [budget, run] of [[0, atOnce], [CONFIG.MIXED_BUDGET, oneByOne], [CONFIG.MIXED_BUDGET, atOnce]]) {
+      if (win.list.length <= least) break;
+      ctx.mixed = budget;
+      const r = run();
+      if (!r.error && r.list.length < win.list.length) win = Object.assign(r, { stats: r.stats || win.stats });
+    }
+    ctx.mixed = 0;
+    ctx.regular = null;
+    return win;
   }
 
   function planExact(req, hooks) {
@@ -2577,13 +2765,11 @@ function PalletEngineFactory() {
     const base = { ok: true, warnings: prep.warnings, basis: req.basis, required: items.map((it, i) => ({ sku: it.sku, productId: it.id, qty: Number(rows[i].qty), cartons: counts[i], units: counts[i] * it.units, unitsPerCarton: it.units })), unit: geomSummary(geom), limits: unitLimitsText(geom) };
     const whole = unitPlanFor(ctx, counts);
     if (whole && whole.validation.ok) return Object.assign(base, { fits: true, loaded: counts, remaining: counts.map(() => 0), additionalUnits: 0, units: unitOutputs(ctx, [counts], req, rows), evaluations: oracle.stats() });
-    let first = fillOneUnit(ctx, oracle, counts);
-    if (sumArr(first) === 0) { const i = counts.findIndex(v => v > 0); first = counts.map(() => 0); first[i] = Math.min(counts[i], singleCapacity(ctx, i)); }
-    const remaining = counts.map((v, i) => v - first[i]);
-    const rest = allocateShipment(ctx, remaining, hooks);
+    const split = spreadLoad(ctx, counts, hooks), ev = split.stats, first = split.list[0], remaining = counts.map((v, i) => v - first[i]);
+    const rest = { units: split.list.slice(1), error: split.error, exhausted: split.exhausted };
     const units = unitOutputs(ctx, [first].concat(rest.units), req, rows);
-    if (rest.exhausted || oracle.exhausted()) base.warnings = base.warnings.concat(['Large order: the search budget was reached, so the split over several load units may use slightly more units than the minimum.']);
-    return Object.assign(base, { fits: false, loaded: first, remaining, additionalUnits: rest.units.length, units, error: rest.error || null, evaluations: oracle.stats() });
+    if (rest.exhausted) base.warnings = base.warnings.concat(['Large order: the search budget was reached, so the split over several load units may use slightly more units than the minimum.']);
+    return Object.assign(base, { fits: false, loaded: first, remaining, additionalUnits: rest.units.length, units, error: rest.error || null, evaluations: ev });
   }
 
   function planMulti(req, hooks) {
@@ -2600,7 +2786,9 @@ function PalletEngineFactory() {
     const warnings = prep.warnings.slice();
     const g = geom;
     const lowerBound = Math.max(1, Math.ceil(volOf(ctx, counts) / (g.L * g.W * g.usableH) - 1e-9), isFinite(g.maxNet) ? Math.ceil(weightOf(ctx, counts) / g.maxNet - 1e-9) : 1);
-    const ship = allocateShipment(ctx, counts, hooks);
+    const whole = unitPlanFor(ctx, counts), split = whole && whole.validation.ok ? { list: [counts] } : spreadLoad(ctx, counts, hooks);
+    const ship = { units: split.list, error: split.error, exhausted: split.exhausted };
+    ctx.mixed = req.strategy === 'perUnit' ? CONFIG.MIXED_BUDGET : 0;
     if (ship.exhausted) warnings.push('Large shipment: the search budget was reached, so the allocation may use slightly more load units than the minimum.');
     let list = ship.units, strategyUsed = 'shipment';
     if (req.strategy === 'perUnit') {
@@ -2840,6 +3028,20 @@ function PalletEngineFactory() {
       const viol = capped.ok ? capped.scenarios.flatMap(s2 => s2.fill.suggestions.concat(s2.fill.combined ? [s2.fill.combined] : []).filter(x => x.adds.some(a => a.sku === 'Carbon Filters' || (a.sku === 'POSTreat' && s2.counts[1] + a.add > 2)))) : [1];
       add(G, '“What else fits” respects Max cartons and Locked quantities', capped.ok && viol.length === 0, `${viol.length} suggestions break a max or lock`);
       add(G, 'Maximum stack layers must be a whole number ≥ 1', validateProductRecord({ sku: 'X', length: 1, width: 1, height: 1, weight: 1, unitsPerCarton: 1, maxStackLayers: 0.5 }).length === 1, 'value 0.5 is rejected');
+    }
+    {
+      const G = 'Mixed stacks';
+      const order = [['P12C2D0', 4], ['P17C2D2', 10], ['Carbon Filters', 8], ['POSTreat', 6]].map(([sku, qty]) => ({ product: P(sku), qty }));
+      const one = planExact({ unit: unitOf(ind), orientationPolicy: 'sku', clearance: 0, basis: 'cartons', noFill: true, rows: order });
+      const u1 = one.ok && one.units[0], st1 = u1 && u1.assessment.checks.find(c => c.key === 'stability');
+      add(G, 'P12 4 / P17 10 / Carbon 8 / POSTreat 6 fits on one Industrial pallet', !!u1 && one.fits && u1.plan.validation.ok && u1.plan.kpis.totalCartons === 28 && st1.status !== 'red', u1 ? `${one.units.length} pallet(s), ${u1.plan.meta.strategy}, volume ${fmt(u1.plan.kpis.volumeUtil, 1)}%, stability ${st1.status}` : one.errors.join(' '));
+      const early = u1 ? u1.plan.placements.filter(p => p.z > 1e-3 && u1.plan.placements.some(q => q.id > p.id && Math.abs(q.z + q.h - p.z) < 1e-3 && Math.min(p.x + p.l, q.x + q.l) - Math.max(p.x, q.x) > 1e-3 && Math.min(p.y + p.w, q.y + q.w) - Math.max(p.y, q.y) > 1e-3)) : [1];
+      add(G, 'The loading sequence never places a carton before the cartons it stands on', early.length === 0, `${early.length} cartons out of order`);
+      const full = { unit: unitOf(euro), orientationPolicy: 'full', clearance: 0, noFill: true };
+      const cap = calcSingle(Object.assign({ product: P('P17C2D2') }, full));
+      const hundred = optimiseMix(Object.assign({ basis: 'cartons', tolerance: 5, mode: 'util', rows: [{ product: P('P17C2D2'), target: 100, priority: 'Normal' }] }, full));
+      const got = hundred.ok ? Math.max(...hundred.scenarios.map(s2 => s2.plan.kpis.totalCartons)) : 0;
+      add(G, 'A 100% single-SKU target mix loads as many cartons as the Single SKU tab', cap.ok && got === cap.summary.maxCartons, `${got} cartons, Single SKU tab ${cap.ok ? cap.summary.maxCartons : '–'}`);
     }
     {
       const G = 'Audit fixes (v1.3)';
@@ -3739,7 +3941,7 @@ function PalletEngineFactory() {
     try { host._v3d = View3D.mount($('.v3d-host', host), plan, { forecast: fc ? fc.placements : null }); liveViews.add(host._v3d); } catch (err) { console.error(err); $('.v3d-host', host).innerHTML = '<div class="msg warn">The 3D view could not be drawn in this browser.</div>'; }
     draw();
   }
-  function tierWord(plan) { return plan.geom.kind === 'container' || (plan.meta && plan.meta.method === 'blocks') ? 'Tier' : 'Layer'; }
+  function tierWord(plan) { return plan.geom.kind === 'container' || (plan.meta && (plan.meta.method === 'blocks' || plan.meta.method === 'mixed')) ? 'Tier' : 'Layer'; }
   function blocksTableHTML(plan) {
     const meta = plan.meta, isC = plan.geom.kind === 'container';
     return `<h4 style="margin-top:14px">${isC ? 'Container blocks – load in this order from the closed end' : 'Column blocks – each block is stacked column by column'}</h4>
@@ -4617,14 +4819,15 @@ function PalletEngineFactory() {
       <div class="details-body">
       <h4>1 · Physical packing engine – “can these exact cartons be placed?”</h4>
       <p>Each carton is placed at real X/Y/Z coordinates. For every layer the engine tests the permitted orientations (upright only, or all six when full rotation is allowed; duplicates removed), and both footprint rotations. A recursive guillotine search over all “normal” positions (combinations of carton lengths and widths) finds the best single-SKU pattern, including mixed-orientation rows and leftover strips – it never relies on FLOOR(L/l) × FLOOR(W/w) alone. Remaining floor space in a layer is filled with other SKUs of equal (preferred) or lower height using maximal-rectangle free-space tracking.</p>
+      <p><b>Mixed stacks (pallets only).</b> When neither full layers nor column blocks can place a given set of quantities, cartons are placed one by one on any flat, fully supporting surface, so small cartons can stand on a short stack next to a taller one. Up to ${fmt(C.MIXED_PLAN)} arrangements are tried and the most stable of up to ${fmt(C.MIXED_LAYOUTS)} valid layouts is used; a layout with red stability is never used. An order is split this way only if that saves a pallet. “What else fits” uses them too. Target % scenarios do not, unless locked or minimum quantities cannot be placed any other way, or you add cartons to a plan. “Does not fit” means that no layout was found, not that none exists.</p>
       <h4>2 · Conservative layers and stability</h4>
-      <p>A layer’s height is the height of its tallest carton. Nothing is ever placed in the air gap above a shorter carton. The next layer may only stand on cartons whose top is exactly at the layer top and that are allowed to carry load; unsupported areas are blocked as obstacles, so every carton is 100% supported (no bridging, no floating cartons). Fragile cartons carry nothing.</p>
+      <p>In a full-layer layout, a layer’s height is the height of its tallest carton and nothing is placed in the air gap above a shorter carton. The next layer may only stand on cartons whose top is exactly at the layer top and that are allowed to carry load; unsupported areas are blocked as obstacles, so every carton is 100% supported (no bridging, no floating cartons). Fragile cartons carry nothing.</p>
       <h4>3 · Mix optimisation engine – “which whole-carton combination best meets the target?”</h4>
       <p>Only integer carton quantities are considered. Candidate combinations are generated by (a) target-following growth – always adding the carton that keeps the selected basis (cartons, saleable units or weight) closest to the target, in doubling batches; (b) utilisation fill-up; (c) proportional scaling with largest-remainder rounding; and (d) local search with add / remove / swap moves. Every candidate is checked by the physical packing engine; weight, volume and dominance pruning avoid pointless attempts (budget ${fmt(C.MAX_PACK_EVALUATIONS)} packing attempts, run in a background Web Worker).</p>
       <h4>4 · Ranking scenarios</h4>
       <p>Score = capacity utilisation % − λ × weighted deviation − μ × weighted deviation beyond tolerance + 0.01 × cartons, where weighted deviation = Σ priority weight × |achieved % − target %| (High ${C.PRIORITY_WEIGHTS.High}, Normal ${C.PRIORITY_WEIGHTS.Normal}, Low ${C.PRIORITY_WEIGHTS.Low}). Closest Target Match uses λ=${C.MODE_WEIGHTS.match.lambda}, μ=${C.MODE_WEIGHTS.match.tolPenalty}; Balanced λ=${C.MODE_WEIGHTS.balanced.lambda}, μ=${C.MODE_WEIGHTS.balanced.tolPenalty}; Maximum Utilisation λ=${C.MODE_WEIGHTS.util.lambda}, μ=${C.MODE_WEIGHTS.util.tolPenalty}. The best candidate for each objective is re-packed with all layer strategies and independently validated (footprint, overlap, height, weight, orientation, full support, counts) before it is shown.</p>
       <h4>5 · Containers</h4>
-      <p>Loose cartons: the container length is cut into strips (loaded wall-by-wall from the closed end) and each strip into single-SKU column blocks; a dynamic programme over SKU subsets finds the shortest total length. The same column-block method is also used on pallets whenever full layers cannot hold a mix of different carton heights. Palletised: each loaded pallet is treated as a rigid box – both orientations, mixed rows, optional 2–3 high stacking, door-height and payload checks.</p>
+      <p>Loose cartons: the container length is cut into strips (loaded wall-by-wall from the closed end) and each strip into single-SKU column blocks; a dynamic programme over SKU subsets finds the shortest total length. The same column-block method is also used on pallets whenever full layers cannot hold a mix of different carton heights; if neither holds the ordered quantities, the engine tries mixed stacks (section 1). Palletised: each loaded pallet is treated as a rigid box – both orientations, mixed rows, optional 2–3 high stacking, door-height and payload checks.</p>
       <h4>6 · Traffic light (GREEN / AMBER / RED)</h4>
       <p>Every plan is rated on stability (tall free-standing columns – a side counts as braced when a neighbouring stack within 25 mm reaches at least 75% of the column height – top-heavy loads, heavy cartons on much lighter ones, overhang), space used (the higher of volume and weight utilisation), target-mix accuracy, weight and height. The worst check decides the colour. Thresholds can be changed above.</p>
       <h4>7 · What else fits</h4>
