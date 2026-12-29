@@ -12,6 +12,7 @@ Packaging Genie is a browser-based pallet and container loading optimiser. You c
   - Exact Quantity
   - Multi-Pallet allocation
   - Pallets → Container
+- **Supplying locations:** tick the pallets each location has (Pallet Master tab), then choose a location on any planning tab to list only its pallets. Containers are always listed. Chennai and 3PL partner are set up without pallets, and can be chosen once you tick theirs. Saved plans and printed reports show the location.
 - **3D view of every load:** rotate, zoom, preset views, build it up layer by layer, play the loading sequence, and hover over a carton for its details. Arrows on the carton sides show which way up each carton is.
 - **Traffic-light status on every plan:**
   - GREEN = ready to load.
@@ -47,7 +48,7 @@ Only `index.html` is published. If a test fails, the site isn't updated.
 
 ## Sharing data across the team
 
-Product, pallet and container masters and saved plans are stored in each person's browser (`localStorage`). To share them, click **Export data (JSON)**, send the file to your colleagues, and have them click **Import data**.
+Product, pallet and container masters, supplying locations and saved plans are stored in each person's browser (`localStorage`). To share them, click **Export data (JSON)**, send the file to your colleagues, and have them click **Import data**.
 
 ## How the optimiser works (short)
 
@@ -114,7 +115,7 @@ Saved Plans shows how much storage is used. A layout larger than 1 MB is saved a
 
 ## Security and data safety
 
-- **Imported data files are untrusted.** Every product, pallet and container is rebuilt from known fields with the right data types and validated. Saved plans from a file keep only their inputs, and the layout is recalculated from your own data when you load them.
+- **Imported data files are untrusted.** Every product, pallet, container and supplying location is rebuilt from known fields with the right data types and validated. Saved plans from a file keep only their inputs, and the layout is recalculated from your own data when you load them.
 - **Text is escaped.** Everything you type (SKUs, names, plan names) is escaped before it is shown.
 - **CSV export is safe.** Cells that start with `=`, `+`, `-` or `@` are neutralised, so they can’t run as spreadsheet formulas.
 - **Storage problems are reported.** If browser storage is full, the app shows an error and never shows a false “Saved.”.

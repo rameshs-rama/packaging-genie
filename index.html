@@ -88,6 +88,10 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid #7fb3e6; ou
 input:disabled, select:disabled { background: var(--input-disabled); color: var(--input-disabled-ink); }
 .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .inline { display: flex; gap: 6px; align-items: center; }
+.label-row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.link-btn { border: 0; background: none; padding: 2px 0; font-size: 12px; font-weight: 600; color: var(--heading); text-decoration: underline; cursor: pointer; }
+.loc-note { font-size: 12px; margin: 0 0 10px; }
+.pallet-ticks { border: 1px solid var(--line2); border-radius: 8px; margin: 0; padding: 8px 12px 12px; display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px 12px; }
 .chk { display: flex !important; align-items: center; gap: 6px; font-weight: 500 !important; color: var(--ink) !important; cursor: pointer; }
 .hint { font-size: 12px; color: var(--muted); margin-top: 3px; }
 .btn { border: 1px solid var(--btn-border); background: var(--btn-bg); border-radius: 7px; padding: 7px 12px; cursor: pointer; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
@@ -270,7 +274,7 @@ details > summary { cursor: pointer; font-weight: 700; color: var(--heading); le
   </div>
   <div class="header-actions">
     <button class="btn ghost theme-toggle" data-action="theme-toggle" id="theme-toggle" aria-label="Switch between light and dark mode">🌙 Dark mode</button>
-    <button class="btn ghost" data-action="export-data" title="Download products, pallets, containers and saved plans as a JSON file to share with the team">Export data (JSON)</button>
+    <button class="btn ghost" data-action="export-data" title="Download products, pallets, containers, supplying locations and saved plans as a JSON file to share with the team">Export data (JSON)</button>
     <label class="btn ghost" title="Load a JSON data file exported from this application">Import data<input type="file" id="import-file" accept=".json,application/json" hidden></label>
   </div>
 </header>
@@ -420,7 +424,9 @@ details > summary { cursor: pointer; font-weight: 700; color: var(--heading); le
       <aside class="panel">
         <h2>Loaded pallets → container</h2>
         <div class="field"><label for="cp-container">Container</label><select id="cp-container"></select><div class="hint" id="cp-container-info"></div></div>
+        <div id="cp-location"></div>
         <div class="field"><label for="cp-pallet">Pallet type</label><select id="cp-pallet"></select></div>
+        <div class="msg warn loc-note" id="cp-loc-note" role="status" hidden></div>
         <div class="row2">
           <div class="field"><label for="cp-qty">Pallets to ship</label><input id="cp-qty" type="number" min="0" step="1" value="20"></div>
           <div class="field"><label for="cp-tiers">Pallet stacking</label><select id="cp-tiers"><option value="1">Not stackable</option><option value="2">Up to 2 high</option><option value="3">Up to 3 high</option></select></div>
@@ -440,7 +446,7 @@ details > summary { cursor: pointer; font-weight: 700; color: var(--heading); le
 
   <!-- ============ MASTERS ============ -->
   <section class="tab" id="tab-products"><div class="panel" id="products-master"></div></section>
-  <section class="tab" id="tab-pallets"><div class="panel" id="pallets-master"></div></section>
+  <section class="tab" id="tab-pallets"><div class="panel" id="pallets-master"></div><div class="panel" id="locations-master"></div></section>
   <section class="tab" id="tab-containers"><div class="panel" id="containers-master"></div></section>
 
   <!-- ============ SAVED PLANS ============ -->
@@ -3106,7 +3112,9 @@ function PalletEngineFactory() {
   const clone = o => JSON.parse(JSON.stringify(o));
 
   /* ------------------------------ STORAGE ------------------------------ */
-  const KEYS = { products: 'pmo.products.v1', pallets: 'pmo.pallets.v1', containers: 'pmo.containers.v1', plans: 'pmo.plans.v1', ui: 'pmo.ui.v1' };
+  const KEYS = { products: 'pmo.products.v1', pallets: 'pmo.pallets.v1', containers: 'pmo.containers.v1', locations: 'pmo.locations.v1', plans: 'pmo.plans.v1', ui: 'pmo.ui.v1' };
+  /* Supplying locations start without pallets: only the user knows what each one has. A location can be chosen once pallets are ticked. */
+  const DEFAULT_LOCATIONS = [{ id: 'loc-chennai', name: 'Chennai', pallets: [] }, { id: 'loc-3pl', name: '3PL partner', pallets: [] }];
   function load(key, fallback) {
     try { const v = localStorage.getItem(key); if (v) { const p = JSON.parse(v); if (p) return p; } } catch (e) { /* storage unavailable */ }
     return clone(fallback);
@@ -3115,7 +3123,7 @@ function PalletEngineFactory() {
     try { localStorage.setItem(key, JSON.stringify(value)); return true; }
     catch (e) { toast('Could not save to browser storage (storage full or blocked).'); return false; }
   }
-  const DB = { products: load(KEYS.products, D.products), pallets: load(KEYS.pallets, D.pallets), containers: load(KEYS.containers, D.containers), plans: load(KEYS.plans, []) };
+  const DB = { products: load(KEYS.products, D.products), pallets: load(KEYS.pallets, D.pallets), containers: load(KEYS.containers, D.containers), locations: load(KEYS.locations, DEFAULT_LOCATIONS), plans: load(KEYS.plans, []) };
   const persist = k => save(KEYS[k], DB[k]);
 
   /* ------------------------------ HELPERS ------------------------------ */
@@ -3284,14 +3292,54 @@ function PalletEngineFactory() {
     try { localStorage.setItem(ASSESS_KEY, JSON.stringify(A)); toast('Saved – applies to the next calculation.'); } catch (err) { toast('Could not save the setting.'); }
   });
 
+  /* ------------------------ SUPPLYING LOCATIONS ------------------------
+     One location applies to all planning tabs ('' = all locations). It limits the pallet lists to the
+     pallets ticked for it in the Pallet Master; containers are always listed. The chosen location always
+     has at least one pallet, and every tab always holds a pallet it has (refreshAllSelects sees to both). */
+  let locId = '';
+  const currentLoc = () => DB.locations.find(x => x.id === locId) || null;
+  const palletsAt = loc => (loc ? DB.pallets.filter(p => loc.pallets.includes(p.id)) : DB.pallets);
+  const isAt = (loc, unit) => { const [kind, id] = String(unit || '').split(':'); return kind !== 'pallet' || palletsAt(loc).some(p => p.id === id); };
+  const locInput = () => ({ loc: locId, locName: currentLoc() ? currentLoc().name : '' });
+  const palletWord = n => `${n} pallet${n === 1 ? '' : 's'}`;
+  function locationFieldHTML(p) {
+    return `<div class="field"><div class="label-row"><label class="lbl" for="${p}-loc">Supplying location</label><button type="button" class="link-btn" data-action="edit-locations">Edit locations</button></div>
+      <select id="${p}-loc" class="loc-select"></select><div class="hint loc-info"></div></div>`;
+  }
+  function locNote(p, text) { const n = $(`#${p}-loc-note`); if (n) { n.textContent = text; n.hidden = !text; } }
+  function refreshLocationSelects() {
+    const was = currentLoc();
+    if (was && !palletsAt(was).length) toast(`${was.name} has no pallets left, so all locations are shown.`);
+    if (!was || !palletsAt(was).length) locId = '';
+    const loc = currentLoc(), n = palletsAt(loc).length;
+    const html = '<option value="">All locations</option>' + DB.locations.map(x => { const none = !palletsAt(x).length; return `<option value="${esc(x.id)}"${none ? ' disabled' : ''}>${esc(x.name)}${none ? ' – no pallets ticked yet' : ''}</option>`; }).join('');
+    $$('.loc-select').forEach(el => { el.innerHTML = html; el.value = locId; });
+    const info = loc ? `Only the ${palletWord(n)} at ${loc.name} ${n === 1 ? 'is' : 'are'} listed.` : DB.locations.some(x => palletsAt(x).length) ? `All ${palletWord(n)} are listed.` : `All ${palletWord(n)} are listed. To plan by location, tick the pallets each location has.`;
+    $$('.loc-info').forEach(el => { el.textContent = info; });
+  }
+  /* The pallet to use at the chosen location: the same one, else one with the same footprint, else the first. */
+  function palletAtLocation(id) {
+    const list = palletsAt(currentLoc()), was = DB.pallets.find(p => p.id === id);
+    return list.find(p => p.id === id) || (was && list.find(p => Number(p.length) === Number(was.length) && Number(p.width) === Number(was.width))) || list[0];
+  }
+  const switchText = (p, was, now) => `${was.name} isn't available at ${currentLoc().name}, so ${now.name} is selected instead.${S[p === 'cp' ? 'contpal' : p] ? ' Calculate again to update the result.' : ''}`;
+  function setLocation(id) {
+    locId = id;
+    SETTINGS_PREFIXES.concat('cp').forEach(p => locNote(p, ''));
+    refreshAllSelects();
+  }
+  document.addEventListener('change', e => { if (e.target.classList && e.target.classList.contains('loc-select')) setLocation(e.target.value); });
+
   /* --------------------------- SETTINGS PANEL -------------------------- */
   function unitOptionsHTML(selected) {
-    return `<optgroup label="Pallets">${DB.pallets.map(p => `<option value="pallet:${esc(p.id)}"${selected === 'pallet:' + p.id ? ' selected' : ''}>${esc(p.name)} — ${esc(p.length)}×${esc(p.width)} mm</option>`).join('')}</optgroup>` +
+    return `<optgroup label="Pallets">${palletsAt(currentLoc()).map(p => `<option value="pallet:${esc(p.id)}"${selected === 'pallet:' + p.id ? ' selected' : ''}>${esc(p.name)} — ${esc(p.length)}×${esc(p.width)} mm</option>`).join('')}</optgroup>` +
       `<optgroup label="Containers – loose cartons">${DB.containers.map(c => `<option value="container:${esc(c.id)}"${selected === 'container:' + c.id ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</optgroup>`;
   }
   function settingsHTML(p) {
     return `
+      ${locationFieldHTML(p)}
       <div class="field"><label for="${p}-unit">Load unit (pallet or container)</label><select id="${p}-unit"></select><div class="hint" id="${p}-unit-info"></div></div>
+      <div class="msg warn loc-note" id="${p}-loc-note" role="status" hidden></div>
       <div class="field"><label for="${p}-orient">Carton orientation</label>
         <select id="${p}-orient">
           <option value="sku">Use SKU default (Keep Upright per product)</option>
@@ -3314,7 +3362,7 @@ function PalletEngineFactory() {
   function initSettings(p, defaultUnit) {
     $(`#${p}-settings`).innerHTML = settingsHTML(p);
     $(`#${p}-unit`).innerHTML = unitOptionsHTML(defaultUnit);
-    $(`#${p}-unit`).addEventListener('change', () => applyUnitDefaults(p));
+    $(`#${p}-unit`).addEventListener('change', () => { locNote(p, ''); applyUnitDefaults(p); });
     applyUnitDefaults(p);
   }
   function getUnitRecord(ref) {
@@ -3351,11 +3399,25 @@ function PalletEngineFactory() {
       ? `${rec.length} × ${rec.width} mm, max height ${rec.maxHeight} mm${rec.standard ? ' · ' + rec.standard : ''}`
       : `Internal ${rec.length} × ${rec.width} × ${rec.height} mm, door ${rec.doorWidth || '–'} × ${rec.doorHeight || '–'} mm. Loose cartons are loaded in SKU blocks, wall-by-wall from the closed end.`;
   }
+  /* The location changed the pallet: its own figures follow, figures the user typed stay. */
+  function replacePallet(p, was, now) {
+    const own = { base: was.baseHeight || 0, tare: was.tare || 0, maxg: was.maxGross || '' }, ovh = $(`#${p}-ovh`).checked;
+    const typed = Object.keys(own).filter(k => $(`#${p}-${k}`).value !== String(own[k])).map(k => [k, $(`#${p}-${k}`).value]);
+    $(`#${p}-unit`).value = 'pallet:' + now.id;
+    applyUnitDefaults(p);
+    typed.forEach(([k, v]) => { $(`#${p}-${k}`).value = v; });
+    if (ovh !== !!was.allowOverhang) $(`#${p}-ovh`).checked = ovh;
+    locNote(p, switchText(p, was, now));
+  }
   function readSettingsRaw(p) {
-    return { unit: $(`#${p}-unit`).value, orient: $(`#${p}-orient`).value, clear: $(`#${p}-clear`).value, base: $(`#${p}-base`).value, tare: $(`#${p}-tare`).value, maxg: $(`#${p}-maxg`).value, ovh: $(`#${p}-ovh`).checked, ovhmm: $(`#${p}-ovhmm`).value };
+    return { ...locInput(), unit: $(`#${p}-unit`).value, orient: $(`#${p}-orient`).value, clear: $(`#${p}-clear`).value, base: $(`#${p}-base`).value, tare: $(`#${p}-tare`).value, maxg: $(`#${p}-maxg`).value, ovh: $(`#${p}-ovh`).checked, ovhmm: $(`#${p}-ovhmm`).value };
   }
   function writeSettingsRaw(p, s) {
     if (!s) return;
+    /* A saved plan brings its location back, unless that location is gone or no longer has the plan's pallet. */
+    const loc = DB.locations.find(x => x.id === s.loc), keep = loc && palletsAt(loc).length && isAt(loc, s.unit);
+    setLocation(keep ? loc.id : '');
+    locNote(p, s.loc && !keep ? `This plan was saved for ${s.locName || 'a location'}, which no longer has its pallet, so all locations are shown.` : '');
     if ([...$(`#${p}-unit`).options].some(o => o.value === s.unit)) $(`#${p}-unit`).value = s.unit;
     applyUnitDefaults(p);
     $(`#${p}-orient`).value = s.orient || 'sku';
@@ -4344,7 +4406,8 @@ function PalletEngineFactory() {
     if (!S.last) { toast('Calculate a pallet in another tab first.'); return; }
     $('#cp-height').value = S.last.loadedHeight;
     $('#cp-gross').value = S.last.gross;
-    const pal = DB.pallets.find(p => p.name === S.last.palletName);
+    const pal = DB.pallets.find(p => p.name === S.last.palletName), loc = currentLoc();
+    if (pal && !isAt(loc, 'pallet:' + pal.id)) { setLocation(''); locNote('cp', `${pal.name} isn't available at ${loc.name}, so all locations are shown.`); } else locNote('cp', '');
     if (pal) $('#cp-pallet').value = pal.id;
     if (S.last.baseHeight === 0) toast('Note: the source pallet has a base height of 0 mm – add the physical pallet deck height to the loaded height if needed.');
   }
@@ -4408,7 +4471,7 @@ function PalletEngineFactory() {
         { k: 'baseHeight', l: 'Pallet base height (mm)', t: 'number' }, { k: 'tare', l: 'Pallet tare weight (kg)', t: 'number' }, { k: 'maxGross', l: 'Maximum gross weight kg (blank = unrestricted)', t: 'number' },
         { k: 'allowOverhang', l: 'Allow overhang default', t: 'check' }
       ],
-      cols: [['name', 'Name'], ['standard', 'Standard / region'], [p => `${p.length} × ${p.width}`, 'L × W (mm)'], ['maxHeight', 'Max height'], [p => p.baseHeight || 0, 'Base'], [p => p.tare || 0, 'Tare kg'], [p => p.maxGross || 'Unrestricted', 'Max gross kg'], [p => (p.allowOverhang ? 'Yes' : 'No'), 'Overhang']],
+      cols: [['name', 'Name'], ['standard', 'Standard / region'], [p => `${p.length} × ${p.width}`, 'L × W (mm)'], ['maxHeight', 'Max height'], [p => p.baseHeight || 0, 'Base'], [p => p.tare || 0, 'Tare kg'], [p => p.maxGross || 'Unrestricted', 'Max gross kg'], [p => (p.allowOverhang ? 'Yes' : 'No'), 'Overhang'], [p => DB.locations.filter(x => x.pallets.includes(p.id)).map(x => x.name).join(', ') || '–', 'Available at']],
       blank: () => ({ name: '', standard: '', length: '', width: '', maxHeight: 1800, baseHeight: 0, tare: 0, maxGross: null, allowOverhang: false }),
       validate(r) {
         const e = [];
@@ -4420,6 +4483,17 @@ function PalletEngineFactory() {
         if (r.maxGross !== null && r.maxGross !== '' && !(Number(r.maxGross) > Number(r.tare || 0))) e.push('Maximum gross weight must exceed the tare weight (or be left blank).');
         return e;
       }
+    },
+    locations: {
+      title: 'Supplying Locations', defaults: DEFAULT_LOCATIONS,
+      fields: [{ k: 'name', l: 'Location name', t: 'text', req: true }, { k: 'pallets', l: 'Pallets available here', t: 'pallets', req: true }],
+      cols: [['name', 'Name'], [x => palletsAt(x).map(p => p.name).join(', ') || 'None ticked yet – click Edit', 'Pallets available']],
+      blank: () => ({ name: '', pallets: [] }),
+      validateName(r, list) {
+        const n = String(r.name || '').trim().toLowerCase();
+        return !n ? ['Location name is required.'] : list.some(x => x.id !== r.id && String(x.name).trim().toLowerCase() === n) ? ['Location name must be unique.'] : [];
+      },
+      validate(r, list) { return this.validateName(r, list).concat(palletsAt(r).length ? [] : ['Tick at least one pallet.']); }
     },
     containers: {
       title: 'Container Master', defaults: D.containers,
@@ -4439,7 +4513,8 @@ function PalletEngineFactory() {
       }
     }
   };
-  const editing = { products: null, pallets: null, containers: null };
+  const editing = { products: null, pallets: null, containers: null, locations: null };
+  const RECORD_WORD = { products: 'product', pallets: 'pallet', containers: 'container', locations: 'location' };
   function renderMaster(kind) {
     const M = MASTERS[kind], list = DB[kind], host = $(`#${kind}-master`);
     const ed = editing[kind];
@@ -4450,6 +4525,7 @@ function PalletEngineFactory() {
       ${kind === 'products' ? '<p class="small muted">Dimensions are OUTER carton dimensions; weight is per complete carton; units per carton = saleable units inside one carton. Values entered in cm are converted to mm for every calculation.</p>' : ''}
       ${kind === 'containers' ? '<p class="small muted">Typical ISO internal dimensions and payloads – always confirm with your carrier; road weight limits in your country may be lower than the container payload.</p>' : ''}
       ${kind === 'pallets' ? '<p class="small muted">Maximum height includes the pallet base. Usable product height = Maximum height − Pallet base height. India sizes are commonly used sizes; confirm with your customer.</p>' : ''}
+      ${kind === 'locations' ? '<p class="small muted">Tick the pallets each location has. When you choose a location on a planning tab, only its pallets are listed. Containers are always listed.</p>' : ''}
       <div class="table-wrap"><table><thead><tr>${M.cols.map(c => `<th>${c[1]}</th>`).join('')}<th></th></tr></thead><tbody>
       ${list.map(rec => `<tr>${M.cols.map(c => `<td>${cell(rec, c)}</td>`).join('')}<td class="nowrap">
         <button class="btn small" data-action="m-edit" data-kind="${kind}" data-id="${esc(rec.id)}">Edit</button>
@@ -4457,28 +4533,39 @@ function PalletEngineFactory() {
         <button class="btn small danger" data-action="m-del" data-kind="${kind}" data-id="${esc(rec.id)}">Delete</button></td></tr>`).join('') || `<tr><td colspan="${M.cols.length + 1}" class="muted">No records.</td></tr>`}
       </tbody></table></div>
       ${ed ? `<form class="master-form" data-kind="${kind}" novalidate>
-        <div class="full"><h3>${ed.id ? 'Edit' : 'Add'} ${kind === 'products' ? 'product' : kind === 'pallets' ? 'pallet' : 'container'}</h3></div>
-        ${M.fields.map(f => `<div class="field">${f.t === 'check'
+        <div class="full"><h3>${ed.id ? 'Edit' : 'Add'} ${RECORD_WORD[kind]}</h3></div>
+        ${M.fields.map(f => (f.t === 'pallets' ? `<fieldset class="full pallet-ticks"><legend class="lbl">${esc(f.l)} *</legend>${DB.pallets.map(p => `<label class="chk"><input type="checkbox" name="${f.k}" value="${esc(p.id)}"${ed[f.k].includes(p.id) ? ' checked' : ''}> ${esc(p.name)} — ${esc(p.length)}×${esc(p.width)} mm</label>`).join('')}</fieldset>` : `<div class="field">${f.t === 'check'
           ? `<label class="chk"><input type="checkbox" name="${f.k}"${ed[f.k] !== false && ed[f.k] ? ' checked' : ''}> ${esc(f.l)}</label>`
           : `<label>${esc(f.l)}${f.req ? ' *' : ''}</label>${f.t === 'select'
             ? `<select name="${f.k}">${f.opts.concat(ed[f.k] && !f.opts.includes(ed[f.k]) ? [ed[f.k]] : []).map(o => `<option value="${esc(o)}"${(ed[f.k] || '') === o ? ' selected' : ''}>${esc(o || f.blank || o)}</option>`).join('')}</select>`
-            : `<input type="${f.t}" name="${f.k}" value="${esc(ed[f.k] === null || ed[f.k] === undefined ? '' : ed[f.k])}"${f.t === 'number' ? ` step="${f.step || 'any'}" min="0"` : ''}>`}`}</div>`).join('')}
+            : `<input type="${f.t}" name="${f.k}" value="${esc(ed[f.k] === null || ed[f.k] === undefined ? '' : ed[f.k])}"${f.t === 'number' ? ` step="${f.step || 'any'}" min="0"` : ''}>`}`}</div>`)).join('')}
         <div class="full" id="${kind}-form-msg"></div>
         <div class="full btn-row"><button class="btn primary" type="submit">Save</button><button class="btn" type="button" data-action="m-cancel" data-kind="${kind}">Cancel</button></div>
       </form>` : ''}`;
     const form = $('form', host);
     if (form) form.addEventListener('submit', e => { e.preventDefault(); saveMasterForm(kind, form); });
   }
-  function saveMasterForm(kind, form) {
-    const M = MASTERS[kind], ed = editing[kind];
-    const rec = Object.assign({}, ed);
-    M.fields.forEach(f => {
+  function readMasterForm(kind, form) {
+    const rec = Object.assign({}, editing[kind]);
+    MASTERS[kind].fields.forEach(f => {
+      if (f.t === 'pallets') { rec[f.k] = $$(`[name="${f.k}"]:checked`, form).map(el => el.value); return; }
       /* querySelector, not form.elements[...]: a field named "length" would return the collection size. */
       const el = form.querySelector(`[name="${f.k}"]`);
       if (f.t === 'check') rec[f.k] = el.checked;
       else if (f.t === 'number') rec[f.k] = el.value === '' ? null : Number(el.value);
       else rec[f.k] = el.value.trim();
     });
+    return rec;
+  }
+  /* Pallets and locations show each other's names: redraw the other table, keeping what is typed in its open form. */
+  function renderLinkedMaster(kind) {
+    const other = { pallets: 'locations', locations: 'pallets' }[kind], form = other && $(`#${other}-master form`);
+    if (!other) return;
+    if (form && editing[other]) editing[other] = readMasterForm(other, form);
+    renderMaster(other);
+  }
+  function saveMasterForm(kind, form) {
+    const M = MASTERS[kind], rec = readMasterForm(kind, form);
     const errs = M.validate(rec, DB[kind]);
     if (errs.length) { $(`#${kind}-form-msg`).innerHTML = msgBox('err', 'Please correct:', errs); return; }
     if (!rec.id) { rec.id = kind[0] + '-' + uid(); DB[kind].push(rec); }
@@ -4487,8 +4574,9 @@ function PalletEngineFactory() {
     const ok = persist(kind);
     editing[kind] = null;
     renderMaster(kind);
-    refreshAllSelects();
+    renderLinkedMaster(kind);
     if (ok) toast('Saved.');
+    refreshAllSelects();
   }
   function masterAction(action, kind, id) {
     const list = DB[kind], M = MASTERS[kind];
@@ -4499,10 +4587,10 @@ function PalletEngineFactory() {
       const src = clone(list.find(x => x.id === id));
       src.id = kind[0] + '-' + uid();
       delete src.color;
-      if (kind === 'products') { let n = 2; while (list.some(p => p.sku === `${src.sku} (copy${n > 2 ? ' ' + n : ''})`)) n++; src.sku = `${src.sku} (copy${n > 2 ? ' ' + n : ''})`; } else src.name = src.name + ' (copy)';
+      if (kind === 'products' || kind === 'locations') { const k = kind === 'products' ? 'sku' : 'name'; let n = 2; while (list.some(p => p[k] === `${src[k]} (copy${n > 2 ? ' ' + n : ''})`)) n++; src[k] = `${src[k]} (copy${n > 2 ? ' ' + n : ''})`; } else src.name = src.name + ' (copy)';
       list.push(src); if (kind === 'products') ensureProductColors(); if (persist(kind)) toast('Duplicated.'); refreshAllSelects();
     } else if (action === 'm-del') {
-      if (list.length <= 1 && kind !== 'products') { toast('At least one record must remain.'); return; }
+      if (list.length <= 1 && kind !== 'products' && kind !== 'locations') { toast('At least one record must remain.'); return; }
       const rec = list.find(x => x.id === id);
       if (!confirm(`Delete "${rec.sku || rec.name}"? This cannot be undone (use Reset defaults to restore the built-in records).`)) return;
       if (editing[kind] && editing[kind].id === id) editing[kind] = null;
@@ -4512,11 +4600,14 @@ function PalletEngineFactory() {
       DB[kind] = clone(M.defaults); if (kind === 'products') ensureProductColors(); editing[kind] = null; if (persist(kind)) toast('Defaults restored.'); refreshAllSelects();
     }
     renderMaster(kind);
+    renderLinkedMaster(kind);
   }
   function refreshAllSelects() {
+    refreshLocationSelects();
     SETTINGS_PREFIXES.forEach(p => {
-      const sel = $(`#${p}-unit`), cur = sel.value;
+      const sel = $(`#${p}-unit`), cur = sel.value, was = isAt(currentLoc(), cur) ? null : getUnitRecord(cur).rec;
       sel.innerHTML = unitOptionsHTML(cur);
+      if (was) { replacePallet(p, was, palletAtLocation(was.id)); return; }
       if (cur && sel.value === cur) { updateUnitInfo(p); return; }   /* same unit: keep what the user typed */
       if (!sel.value && sel.options.length) sel.selectedIndex = 0;
       applyUnitDefaults(p);
@@ -4528,8 +4619,10 @@ function PalletEngineFactory() {
     sku.innerHTML = productOptionsHTML(cur);
     const cpC = $('#cp-container').value, cpP = $('#cp-pallet').value;
     $('#cp-container').innerHTML = DB.containers.map(c => `<option value="${esc(c.id)}"${c.id === cpC ? ' selected' : ''}>${esc(c.name)}</option>`).join('');
-    $('#cp-pallet').innerHTML = DB.pallets.map(p => `<option value="${esc(p.id)}">${esc(p.name)} — ${esc(p.length)}×${esc(p.width)}</option>`).join('');
-    if ([...$('#cp-pallet').options].some(o => o.value === cpP)) $('#cp-pallet').value = cpP;
+    $('#cp-pallet').innerHTML = palletsAt(currentLoc()).map(p => `<option value="${esc(p.id)}">${esc(p.name)} — ${esc(p.length)}×${esc(p.width)}</option>`).join('');
+    const cpWas = DB.pallets.find(p => p.id === cpP), cpNow = palletAtLocation(cpP);
+    $('#cp-pallet').value = cpNow.id;
+    if (cpWas && cpNow !== cpWas) locNote('cp', switchText('cp', cpWas, cpNow));
     cpInfo();
     renderMixTable(); renderQtyTable('exact'); renderQtyTable('multi');
   }
@@ -4538,13 +4631,14 @@ function PalletEngineFactory() {
     $('#cp-container-info').textContent = c ? `Internal ${c.length} × ${c.width} × ${c.height} mm · door ${c.doorWidth || '–'} × ${c.doorHeight || '–'} mm · payload ${fmt(c.maxPayload)} kg` : '';
   }
   $('#cp-container').addEventListener('change', cpInfo);
+  $('#cp-pallet').addEventListener('change', () => locNote('cp', ''));
 
   /* ============================ SAVED PLANS ============================ */
   function getInputs(mode) {
     if (mode === 'single') return { settings: readSettingsRaw('single'), sku: $('#single-sku').value };
     if (mode === 'mix') return { settings: readSettingsRaw('mix'), rows: clone(mixRows), basis: $('#mix-basis').value, tol: $('#mix-tol').value, tolCustom: $('#mix-tol-custom').value, mode: $('#mix-mode').value, name: $('#mix-name').value };
     if (mode === 'exact' || mode === 'multi') return { settings: readSettingsRaw(mode), rows: clone(qtyRows[mode]), basis: $(`#${mode}-basis`).value, strategy: mode === 'multi' ? $('#multi-strategy').value : undefined };
-    if (mode === 'contpal') return { container: $('#cp-container').value, pallet: $('#cp-pallet').value, qty: $('#cp-qty').value, tiers: $('#cp-tiers').value, height: $('#cp-height').value, gross: $('#cp-gross').value, clear: $('#cp-clear').value };
+    if (mode === 'contpal') return { ...locInput(), container: $('#cp-container').value, pallet: $('#cp-pallet').value, qty: $('#cp-qty').value, tiers: $('#cp-tiers').value, height: $('#cp-height').value, gross: $('#cp-gross').value, clear: $('#cp-clear').value };
     return {};
   }
   function setInputs(mode, inp) {
@@ -4603,12 +4697,12 @@ function PalletEngineFactory() {
     const def = mode === 'mix' && $('#mix-name').value.trim() ? $('#mix-name').value.trim() : `${MODE_NAMES[mode]} ${new Date().toLocaleDateString('en-GB')}`;
     const name = prompt('Save plan as:', def);
     if (!name) return;
-    const inputs = clone(st.inputs);
+    const inputs = clone(st.inputs), at = inputs.settings && inputs.settings.locName;
     if (mode === 'mix') { $('#mix-name').value = name; inputs.name = name; }
     const packed = mapResultPlans(st.res, compactPlanData);
     const adjusted = mode === 'single' && st.adjusted ? Object.assign({}, st.adjusted, { plan: compactPlanData(st.adjusted.plan) }) : null;
     const tooBig = JSON.stringify(packed).length + (adjusted ? JSON.stringify(adjusted).length : 0) > 1000000;
-    const rec = { id: uid(), name, mode, created: new Date().toISOString(), unitName: resultUnitName(mode), inputs, result: tooBig ? null : packed, adjusted: tooBig ? null : adjusted, selected: S[mode + 'Sel'] || 0 };
+    const rec = { id: uid(), name, mode, created: new Date().toISOString(), unitName: resultUnitName(mode) + (at ? ` · ${at}` : ''), inputs, result: tooBig ? null : packed, adjusted: tooBig ? null : adjusted, selected: S[mode + 'Sel'] || 0 };
     DB.plans.unshift(rec);
     if (tooBig) { if (persist('plans')) toast('Very large layout: the inputs were saved – click Load and recalculate to rebuild the layout.'); }
     else if (!persist('plans')) { rec.result = null; DB.plans[0] = rec; if (persist('plans')) toast('Plan saved without the calculated layout (browser storage is full) – it will be recalculated when loaded.'); }
@@ -4763,11 +4857,12 @@ function PalletEngineFactory() {
     } else {
       body = `<h1>${esc(MODE_NAMES[mode])} plan – ${esc(res.unit.name)}</h1><p>${esc(date)} · ${res.units.length} unit(s)</p>` + res.units.map((u, i) => (u.plan ? `<div class="${i ? 'print-break' : ''}">${printPlanBlock(u.plan, `Unit ${u.no}: ${u.description}`, u.assessment)}</div>` : '')).join('');
     }
-    $('#print-report').innerHTML = `<div class="print-head">${RAMA_LOGO ? `<img src="${RAMA_LOGO}" alt="RAMA">` : ''}<div><b style="font-size:15px">Packaging Genie</b><br><span style="font-size:10px">Pallet &amp; container loading plan</span></div></div>` + body;
+    const at = st.inputs && (st.inputs.settings || st.inputs).locName;
+    $('#print-report').innerHTML = `<div class="print-head">${RAMA_LOGO ? `<img src="${RAMA_LOGO}" alt="RAMA">` : ''}<div><b style="font-size:15px">Packaging Genie</b><br><span style="font-size:10px">Pallet &amp; container loading plan${at ? ` · Supplying location: <b>${esc(at)}</b>` : ''}</span></div></div>` + body;
     window.print();
   }
   function exportData() {
-    const data = { app: 'packaging-genie', version: Engine.CONFIG.VERSION, exported: new Date().toISOString(), products: DB.products, pallets: DB.pallets, containers: DB.containers, plans: DB.plans };
+    const data = { app: 'packaging-genie', version: Engine.CONFIG.VERSION, exported: new Date().toISOString(), products: DB.products, pallets: DB.pallets, containers: DB.containers, locations: DB.locations, plans: DB.plans };
     downloadFile(`packaging-genie-data-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(data, null, 2), 'application/json');
   }
   /* Imported files are untrusted: every record is rebuilt from known fields with the right types. */
@@ -4777,6 +4872,7 @@ function PalletEngineFactory() {
   const sanitizeProduct = p => ({ id: sId(p.id) || 'p-' + uid(), sku: sStr(p.sku, 80), brand: sStr(p.brand, 60), description: sStr(p.description), length: sNum(p.length), width: sNum(p.width), height: sNum(p.height), dimUnit: p.dimUnit === 'mm' ? 'mm' : 'cm', unitsPerCarton: sNum(p.unitsPerCarton), weight: sNum(p.weight), keepUpright: p.keepUpright !== false, maxStackLayers: sNum(p.maxStackLayers), maxStackWeight: sNum(p.maxStackWeight), fragile: p.fragile === true, canSupport: p.canSupport !== false, active: p.active !== false, color: /^#[0-9a-f]{6}$/i.test(p.color || '') ? p.color : undefined });
   const sanitizePallet = p => ({ id: sId(p.id) || 'p-' + uid(), name: sStr(p.name, 100), standard: sStr(p.standard, 120), length: sNum(p.length), width: sNum(p.width), maxHeight: sNum(p.maxHeight), baseHeight: sNum(p.baseHeight) || 0, tare: sNum(p.tare) || 0, maxGross: sNum(p.maxGross), allowOverhang: p.allowOverhang === true });
   const sanitizeContainer = c => ({ id: sId(c.id) || 'c-' + uid(), name: sStr(c.name, 100), length: sNum(c.length), width: sNum(c.width), height: sNum(c.height), doorWidth: sNum(c.doorWidth), doorHeight: sNum(c.doorHeight), maxPayload: sNum(c.maxPayload), topClearance: sNum(c.topClearance) || 0 });
+  const sanitizeLocations = list => { const seen = new Set(); return list.filter(x => x && typeof x === 'object').map(x => { const id = sId(x.id), rec = { id: id && !seen.has(id) ? id : 'l-' + uid(), name: sStr(x.name, 80).trim(), pallets: Array.isArray(x.pallets) ? x.pallets.map(sId).filter(Boolean) : [] }; seen.add(rec.id); return rec; }); };
   /* Saved plans keep their inputs only; the layout is recalculated from your data when loaded. */
   const sanitizePlan = pl => ({ id: sId(pl.id) || uid(), name: sStr(pl.name, 120) || 'Imported plan', mode: ['single', 'mix', 'exact', 'multi'].includes(pl.mode) ? pl.mode : 'mix', created: isNaN(Date.parse(pl.created)) ? new Date().toISOString() : new Date(pl.created).toISOString(), unitName: sStr(pl.unitName, 100), inputs: pl.inputs && typeof pl.inputs === 'object' ? JSON.parse(JSON.stringify(pl.inputs)) : {}, result: null, selected: 0 });
   function importData(file) {
@@ -4785,18 +4881,18 @@ function PalletEngineFactory() {
       try {
         const raw = JSON.parse(fr.result);
         if (!raw || !['packaging-genie', 'pallet-mix-optimiser'].includes(raw.app) || !Array.isArray(raw.products) || !Array.isArray(raw.pallets)) throw new Error('This is not a Packaging Genie data file.');
-        const d = { products: raw.products.map(sanitizeProduct), pallets: raw.pallets.map(sanitizePallet), containers: Array.isArray(raw.containers) ? raw.containers.map(sanitizeContainer) : null, plans: Array.isArray(raw.plans) ? raw.plans.map(sanitizePlan) : null };
+        const d = { products: raw.products.map(sanitizeProduct), pallets: raw.pallets.map(sanitizePallet), containers: Array.isArray(raw.containers) ? raw.containers.map(sanitizeContainer) : null, locations: Array.isArray(raw.locations) ? sanitizeLocations(raw.locations) : null, plans: Array.isArray(raw.plans) ? raw.plans.map(sanitizePlan) : null };
         const bad = d.products.map(p => Engine.validateProductRecord(p)).flat()
-          .concat(d.pallets.map(p => MASTERS.pallets.validate(p, d.pallets)).flat(), (d.containers || []).map(c => MASTERS.containers.validate(c, d.containers)).flat());
+          .concat(d.pallets.map(p => MASTERS.pallets.validate(p, d.pallets)).flat(), (d.containers || []).map(c => MASTERS.containers.validate(c, d.containers)).flat(), (d.locations || []).map(x => MASTERS.locations.validateName(x, d.locations)).flat());
         if (!d.pallets.length) bad.push('The file contains no pallets.');
         if (bad.length) throw new Error('Invalid records in file: ' + bad.slice(0, 3).join(' '));
-        if (!confirm(`Import ${d.products.length} products, ${d.pallets.length} pallets, ${(d.containers || []).length} containers and ${(d.plans || []).length} saved plans? This replaces the current data in this browser.`)) return;
-        DB.products = d.products; DB.pallets = d.pallets; if (d.containers && d.containers.length) DB.containers = d.containers; if (d.plans) DB.plans = d.plans;
+        if (!confirm(`Import ${d.products.length} products, ${d.pallets.length} pallets, ${(d.containers || []).length} containers, ${d.locations ? `${d.locations.length} supplying locations ` : ''}and ${(d.plans || []).length} saved plans? This replaces the current data in this browser.`)) return;
+        DB.products = d.products; DB.pallets = d.pallets; if (d.containers && d.containers.length) DB.containers = d.containers; if (d.locations) DB.locations = d.locations; if (d.plans) DB.plans = d.plans;
         ensureProductColors();
-        const ok = ['products', 'pallets', 'containers', 'plans'].map(persist).every(Boolean);
-        ['products', 'pallets', 'containers'].forEach(renderMaster);
-        refreshAllSelects(); renderPlans();
+        const ok = ['products', 'pallets', 'containers', 'locations', 'plans'].map(persist).every(Boolean);
+        ['products', 'pallets', 'containers', 'locations'].forEach(renderMaster);
         if (ok) toast('Data imported. Saved plans from the file are recalculated when you load them.');
+        refreshAllSelects(); renderPlans();
       } catch (e) { alert('Import failed: ' + e.message); }
     };
     fr.readAsText(file);
@@ -4836,6 +4932,8 @@ function PalletEngineFactory() {
       <p>The 3D view is drawn from the same carton coordinates as the tables. Arrows on the carton sides point to each carton’s original top, like the “this way up” print on a real carton, so upright and turned cartons are easy to tell apart. “Play loading sequence” shows the order in which to place the cartons.</p>
       <h4>9 · Forecast fill</h4>
       <p>Every loading plan can show a forecast of what would fill the remaining space: the planned cartons stay where they are, and the exposed pallet floor and carton tops are filled with cartons of the mix SKUs first, then other active products, stacked to the usable height within the weight limit and the stacking limits. The combined load passes the same physical check; forecast cartons are drawn hatched in orange and are not part of the plan until “Add forecast to plan” is used (which re-plans the whole load).</p>
+      <h4>10 · Supplying locations</h4>
+      <p>Tick the pallets each location has in the Pallet Master tab. The location you choose applies to every planning tab and limits the pallet lists to those pallets; containers are always listed. If the selected pallet is not available there, one with the same footprint is selected, or else the first pallet of that location, and a note tells you so.</p>
       <h4>Assumptions (version 1)</h4>
       <ul><li>Dimensions are outer carton dimensions; cm values are converted to mm.</li><li>Maximum height includes the pallet base; usable height = maximum − base.</li><li>Clearance is applied between cartons (not at the pallet edge); it defaults to 0 mm on pallets, 5 mm for loose cartons in containers and 25 mm between pallets in a container.</li><li>Overhang, when allowed, applies to the pallet footprint; upper layers still need full support.</li><li>“Maximum stack layers” is a crush-strength limit: a carton of that SKU never has more than (maximum − 1) tiers of any product resting on it; fragile cartons carry nothing. Maximum stack weight is stored for future use.</li><li>Container weights are payload limits; road limits may be lower.</li></ul>
       </div>`;
@@ -4846,7 +4944,9 @@ function PalletEngineFactory() {
     const b = e.target.closest('[data-action]');
     if (!b) return;
     const a = b.dataset.action;
+    if (a.startsWith('run-')) locNote({ 'run-contpal': 'cp' }[a] || a.slice(4), '');
     switch (a) {
+      case 'edit-locations': showTab('pallets'); $('#locations-master').scrollIntoView(); break;
       case 'run-single': runSingle(); break;
       case 'run-mix': runMix(); break;
       case 'run-exact': runQty('exact'); break;
@@ -4884,6 +4984,7 @@ function PalletEngineFactory() {
 
   /* ================================ INIT =============================== */
   if (ensureProductColors()) persist('products');
+  $('#cp-location').innerHTML = locationFieldHTML('cp');
   initSettings('single', 'pallet:pal-industrial');
   initSettings('mix', 'pallet:pal-industrial');
   initSettings('exact', 'pallet:pal-industrial');
@@ -4897,7 +4998,7 @@ function PalletEngineFactory() {
   if ([...$('#cp-container').options].some(o => o.value === 'c-40hc')) $('#cp-container').value = 'c-40hc';
   if ([...$('#cp-pallet').options].some(o => o.value === 'pal-euro')) $('#cp-pallet').value = 'pal-euro';
   cpInfo();
-  ['products', 'pallets', 'containers'].forEach(renderMaster);
+  ['products', 'pallets', 'containers', 'locations'].forEach(renderMaster);
   renderPlans();
   renderMethod();
   renderAssessSettings();
