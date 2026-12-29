@@ -150,5 +150,28 @@ for (let n = 0; n < N; n++) {
     if (e.length) { fails++; console.log(`FAIL case ${n} ${which} ${unit.kind}:`, e.slice(0, 5).join('; ')); }
   }
 }
-console.log(`${N} random cases, ${plans} plans independently checked, ${addChecks} “Add to plan” re-plans checked, ${forecasts} forecast overlays checked, ${fails} failures, ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+// Small mixed orders: the loads that mixed stacks are for. Same independent checks, plus the loading
+// order: a carton must never have a lower number than a carton it stands on.
+let mixed = 0;
+for (let n = 0; n < N; n++) {
+  const pl = pick(Engine.DEFAULTS.pallets);
+  const unit = { kind: 'pallet', name: pl.name, L: pl.length, W: pl.width, maxHeight: pl.maxHeight, baseHeight: 0, tare: 0, maxGross: rnd() < 0.3 ? 400 + Math.round(rnd() * 400) : null };
+  const products = Engine.DEFAULTS.products.map(p => [rnd(), p]).sort((a, b) => a[0] - b[0]).slice(0, 3 + Math.floor(rnd() * 3)).map(a => (rnd() < 0.15 ? { ...a[1], maxStackLayers: 2 } : a[1]));
+  const clearance = rnd() < 0.2 ? 5 : 0, overhang = rnd() < 0.15 ? 20 : 0;
+  const res = Engine.planExact({ unit, orientationPolicy: pick(['sku', 'sku', 'full']), clearance, allowOverhang: overhang > 0, overhangMm: overhang, basis: 'cartons', noFill: true, rows: products.map(p => ({ product: p, qty: 2 + Math.floor(rnd() * 11) })) });
+  const e = res.ok ? [] : ['not planned: ' + res.errors[0]];
+  for (const u of res.units || []) {
+    plans++;
+    e.push(...checkPlan(u.plan, unit, products, u.counts, clearance, overhang));
+    if (u.plan.meta.method !== 'mixed') continue;
+    mixed++;
+    if (u.assessment.checks.find(c => c.key === 'stability').status === 'red') e.push('mixed stack rated red for stability');
+    const P = u.plan.placements;
+    if (P.some(p => P.some(q => q.id > p.id && Math.abs(q.z + q.h - p.z) < TOL && Math.min(p.x + p.l, q.x + q.l) - Math.max(p.x, q.x) > TOL && Math.min(p.y + p.w, q.y + q.w) - Math.max(p.y, q.y) > TOL))) e.push('loading order');
+  }
+  if (res.ok && products.some((_, i) => res.units.reduce((s, u) => s + u.counts[i], 0) !== res.required[i].cartons)) e.push('allocation totals');
+  if (e.length) { fails++; console.log(`FAIL order ${n}:`, e.slice(0, 5).join('; ')); }
+}
+if (N >= 100 && !mixed) { fails++; console.log('FAIL no order used mixed stacks'); }
+console.log(`${N} random cases and ${N} small mixed orders (${mixed} mixed-stack pallets), ${plans} plans independently checked, ${addChecks} “Add to plan” re-plans checked, ${forecasts} forecast overlays checked, ${fails} failures, ${((Date.now() - t0) / 1000).toFixed(1)} s`);
 process.exit(fails ? 1 : 0);
